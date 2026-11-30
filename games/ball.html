@@ -1,0 +1,691 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>球球大作战 · AI 对手</title>
+    <style>
+        * {
+            box-sizing: border-box;
+            user-select: none;
+        }
+        body {
+            margin: 0;
+            min-height: 100vh;
+            background: linear-gradient(145deg, #0b1a2e, #1a2f3f);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-family: 'Segoe UI', Roboto, system-ui, sans-serif;
+        }
+        .game-container {
+            background: #0e1f2c;
+            padding: 20px 20px 25px;
+            border-radius: 48px;
+            box-shadow: 0 25px 35px rgba(0, 0, 0, 0.7), inset 0 1px 4px rgba(255, 255, 255, 0.1);
+        }
+        canvas {
+            display: block;
+            width: 800px;
+            height: 600px;
+            border-radius: 28px;
+            box-shadow: inset 0 0 0 2px #2e4b5f, 0 10px 20px rgba(0, 0, 0, 0.5);
+            cursor: none;
+            background: #0f1e2b;
+        }
+        .hud {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin: 16px 12px 0;
+            color: #b4d9f0;
+            text-shadow: 0 2px 3px black;
+            font-weight: 600;
+            letter-spacing: 0.5px;
+        }
+        .hud span {
+            background: #132a38;
+            padding: 8px 22px;
+            border-radius: 40px;
+            box-shadow: inset 0 2px 6px #00000055, 0 5px 10px #00000030;
+            border: 1px solid #2f5e74;
+            backdrop-filter: blur(2px);
+        }
+        .hud .hint {
+            font-size: 0.9rem;
+            font-weight: 400;
+            color: #8bb8d4;
+            background: #10222e;
+            padding: 6px 18px;
+        }
+        button {
+            background: #2a6d8a;
+            border: none;
+            border-radius: 36px;
+            padding: 10px 28px;
+            font-weight: bold;
+            font-size: 1rem;
+            color: #e9f4ff;
+            letter-spacing: 0.5px;
+            cursor: pointer;
+            box-shadow: 0 7px 0 #0f3a4a, 0 10px 15px #00000050;
+            transition: 0.07s ease;
+            border: 1px solid #5eb0cf;
+            text-shadow: 0 1px 2px black;
+        }
+        button:active {
+            transform: translateY(6px);
+            box-shadow: 0 2px 0 #0f3a4a, 0 8px 15px #00000050;
+        }
+    </style>
+</head>
+<body>
+<div class="game-container">
+    <canvas id="gameCanvas" width="800" height="600"></canvas>
+    <div class="hud">
+        <span>🏆 分数: <span id="scoreDisplay">0</span></span>
+        <span class="hint">🖱️ 鼠标控制移动</span>
+        <button id="resetBtn">新的一局</button>
+    </div>
+</div>
+<script>
+    (function() {
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const scoreSpan = document.getElementById('scoreDisplay');
+
+        // ---------- 固定参数 ----------
+        const WORLD_WIDTH = 800;
+        const WORLD_HEIGHT = 600;
+        const PLAYER_START_RADIUS = 22;
+        const AI_START_RADIUS = 18;
+        const FOOD_RADIUS = 5;
+        const AI_COUNT = 4;                // 4个AI对手
+        const FOOD_COUNT = 70;
+        const MAX_PLAYER_RADIUS = 120;     // 防止过大失控
+        const MIN_RADIUS = 6;             // 最小半径, 防止AI/玩家消失
+        const PLAYER_SPEED_FACTOR = 1.6;   // 玩家基础速度系数
+        const AI_SPEED_FACTOR = 1.1;       // AI 基础速度系数
+        const EAT_SIZE_RATIO = 1.15;       // 大小比 >= 1.15 才能吃
+        const AI_CHASE_RATIO = 0.9;        // AI 追更小物体的阈值 (自身半径 * 0.9 > 目标)
+        const AI_FLEE_RATIO = 1.25;        // 遇到更大的AI/玩家逃跑阈值
+
+        // ---------- 游戏状态 ----------
+        let player = {
+            x: WORLD_WIDTH / 2,
+            y: WORLD_HEIGHT / 2,
+            r: PLAYER_START_RADIUS,
+            color: '#4ec0e9',
+            type: 'player'
+        };
+
+        let aiBalls = [];
+        let foods = [];
+        let mouseX = player.x;
+        let mouseY = player.y;
+
+        let score = 0;
+        let gameOver = false;
+
+        // ---------- 辅助函数 ----------
+        function randomRange(min, max) {
+            return Math.random() * (max - min) + min;
+        }
+
+        // 确保生成位置不与现有物体重叠太厉害 (用于食物和AI出生)
+        function isPositionFree(x, y, radius, ignoreList = []) {
+            // 与玩家碰撞检测 (如果玩家存在且不在忽略列表)
+            if (!ignoreList.includes(player)) {
+                const dx = player.x - x;
+                const dy = player.y - y;
+                const dist = Math.sqrt(dx*dx + dy*dy);
+                if (dist < radius + player.r + 6) return false;
+            }
+            // 与AI碰撞检测
+            for (let ai of aiBalls) {
+                if (ignoreList.includes(ai)) continue;
+                const dx = ai.x - x;
+                const dy = ai.y - y;
+                const dist = Math.sqrt(dx*dx + dy*dy);
+                if (dist < radius + ai.r + 6) return false;
+            }
+            // 与食物碰撞检测 (食物之间别太挤，可选，但没关系)
+            for (let f of foods) {
+                const dx = f.x - x;
+                const dy = f.y - y;
+                const dist = Math.sqrt(dx*dx + dy*dy);
+                if (dist < radius + f.r + 2) return false;
+            }
+            return true;
+        }
+
+        // 生成食物 (避开玩家/AI/已有食物)
+        function spawnFood() {
+            let attempts = 0;
+            const maxAttempts = 200;
+            let newFood = null;
+            while (attempts < maxAttempts) {
+                const x = randomRange(FOOD_RADIUS + 2, WORLD_WIDTH - FOOD_RADIUS - 2);
+                const y = randomRange(FOOD_RADIUS + 2, WORLD_HEIGHT - FOOD_RADIUS - 2);
+                if (isPositionFree(x, y, FOOD_RADIUS, [])) {
+                    newFood = {
+                        x, y,
+                        r: FOOD_RADIUS,
+                        color: `hsl(${Math.random() * 360}, 80%, 70%)`,
+                        type: 'food'
+                    };
+                    break;
+                }
+                attempts++;
+            }
+            // 如果找不到位置(极端情况) 直接随机放置但忽略重叠检测
+            if (!newFood) {
+                newFood = {
+                    x: randomRange(FOOD_RADIUS, WORLD_WIDTH - FOOD_RADIUS),
+                    y: randomRange(FOOD_RADIUS, WORLD_HEIGHT - FOOD_RADIUS),
+                    r: FOOD_RADIUS,
+                    color: `hsl(${Math.random() * 360}, 80%, 70%)`,
+                    type: 'food'
+                };
+            }
+            foods.push(newFood);
+        }
+
+        // 初始化 / 重置游戏
+        function resetGame() {
+            // 重置玩家
+            player = {
+                x: WORLD_WIDTH / 2,
+                y: WORLD_HEIGHT / 2,
+                r: PLAYER_START_RADIUS,
+                color: '#4ec0e9',
+                type: 'player'
+            };
+            mouseX = player.x;
+            mouseY = player.y;
+            score = 0;
+            gameOver = false;
+            updateScoreDisplay();
+
+            // 清空AI和食物
+            aiBalls = [];
+            foods = [];
+
+            // 生成AI (确保位置不重叠)
+            for (let i = 0; i < AI_COUNT; i++) {
+                let attempts = 0;
+                let placed = false;
+                while (!placed && attempts < 300) {
+                    const x = randomRange(AI_START_RADIUS + 10, WORLD_WIDTH - AI_START_RADIUS - 10);
+                    const y = randomRange(AI_START_RADIUS + 10, WORLD_HEIGHT - AI_START_RADIUS - 10);
+                    // 距离玩家不能太近，否则开局就追杀
+                    const dx = x - player.x;
+                    const dy = y - player.y;
+                    const distToPlayer = Math.sqrt(dx*dx + dy*dy);
+                    if (distToPlayer > 150 && isPositionFree(x, y, AI_START_RADIUS, [])) {
+                        const hue = (i * 67) % 360;
+                        aiBalls.push({
+                            x, y,
+                            r: AI_START_RADIUS,
+                            color: `hsl(${hue}, 75%, 60%)`,
+                            type: 'ai',
+                            // 每个AI可存储额外状态（预留）
+                        });
+                        placed = true;
+                    }
+                    attempts++;
+                }
+                // 实在找不到合适位置，强行放置但远离玩家
+                if (!placed) {
+                    let x, y, safe = false;
+                    for (let t = 0; t < 100; t++) {
+                        x = randomRange(50, WORLD_WIDTH - 50);
+                        y = randomRange(50, WORLD_HEIGHT - 50);
+                        const dx = x - player.x;
+                        const dy = y - player.y;
+                        if (Math.sqrt(dx*dx + dy*dy) > 120) {
+                            safe = true;
+                            break;
+                        }
+                    }
+                    if (!safe) {
+                        x = player.x + (Math.random() > 0.5 ? 150 : -150);
+                        y = player.y + (Math.random() > 0.5 ? 150 : -150);
+                        x = Math.min(Math.max(x, 30), WORLD_WIDTH - 30);
+                        y = Math.min(Math.max(y, 30), WORLD_HEIGHT - 30);
+                    }
+                    aiBalls.push({
+                        x, y,
+                        r: AI_START_RADIUS,
+                        color: `hsl(${i * 70}, 75%, 60%)`,
+                        type: 'ai',
+                    });
+                }
+            }
+
+            // 生成食物
+            for (let i = 0; i < FOOD_COUNT; i++) {
+                spawnFood();
+            }
+        }
+
+        // 更新分数UI
+        function updateScoreDisplay() {
+            scoreSpan.textContent = Math.floor(score);
+        }
+
+        // ---------- 吃球逻辑 ----------
+        // 检测两个球是否可吃: 大球吃小球  (ratio 条件)
+        function canEat(big, small) {
+            return big.r > small.r * EAT_SIZE_RATIO;
+        }
+
+        // 处理玩家吃食物和AI (以及AI吃食物、AI吃AI)
+        function handleEating() {
+            // 玩家吃食物
+            for (let i = foods.length - 1; i >= 0; i--) {
+                const food = foods[i];
+                const dx = player.x - food.x;
+                const dy = player.y - food.y;
+                const dist = Math.sqrt(dx*dx + dy*dy);
+                if (dist < player.r + food.r && player.r > food.r * 1.05) { // 玩家足够大
+                    // 吃食物
+                    player.r = Math.min(MAX_PLAYER_RADIUS, player.r + 0.9);
+                    score += 1.5;
+                    foods.splice(i, 1);
+                    // 补充一个新食物
+                    spawnFood();
+                }
+            }
+
+            // 玩家吃AI
+            for (let i = aiBalls.length - 1; i >= 0; i--) {
+                const ai = aiBalls[i];
+                const dx = player.x - ai.x;
+                const dy = player.y - ai.y;
+                const dist = Math.sqrt(dx*dx + dy*dy);
+                if (dist < player.r + ai.r && canEat(player, ai)) {
+                    // 玩家吃掉AI
+                    player.r = Math.min(MAX_PLAYER_RADIUS, player.r + ai.r * 0.45);
+                    score += Math.floor(ai.r * 2.5);
+                    aiBalls.splice(i, 1);
+                    // 一段时间后补充AI? 但为了平衡，不立刻补充，保持AI数量动态。可以之后补充，但为了不减少难度，用重组逻辑在后面处理。
+                }
+            }
+
+            // AI吃食物
+            for (let ai of aiBalls) {
+                for (let i = foods.length - 1; i >= 0; i--) {
+                    const food = foods[i];
+                    const dx = ai.x - food.x;
+                    const dy = ai.y - food.y;
+                    const dist = Math.sqrt(dx*dx + dy*dy);
+                    if (dist < ai.r + food.r && ai.r > food.r * 1.05) {
+                        ai.r = Math.min(MAX_PLAYER_RADIUS * 0.9, ai.r + 0.65);
+                        foods.splice(i, 1);
+                        spawnFood(); // 补充食物
+                    }
+                }
+            }
+
+            // AI吃其他AI (较大的AI吃较小的AI)
+            for (let i = 0; i < aiBalls.length; i++) {
+                for (let j = i + 1; j < aiBalls.length; j++) {
+                    const a = aiBalls[i];
+                    const b = aiBalls[j];
+                    if (!a || !b) continue;
+                    const dx = a.x - b.x;
+                    const dy = a.y - b.y;
+                    const dist = Math.sqrt(dx*dx + dy*dy);
+                    if (dist < Math.max(a.r, b.r) + Math.min(a.r, b.r)) {
+                        if (canEat(a, b)) {
+                            // a 吃 b
+                            a.r = Math.min(MAX_PLAYER_RADIUS * 0.95, a.r + b.r * 0.4);
+                            aiBalls.splice(j, 1);
+                            j--; // 调整索引
+                        } else if (canEat(b, a)) {
+                            // b 吃 a
+                            b.r = Math.min(MAX_PLAYER_RADIUS * 0.95, b.r + a.r * 0.4);
+                            aiBalls.splice(i, 1);
+                            i--; // 跳出内循环, 用break或者调整
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 如果AI数量少于初始数量，补充新AI（保持游戏热度）
+            while (aiBalls.length < AI_COUNT) {
+                let attempts = 0;
+                let placed = false;
+                while (!placed && attempts < 200) {
+                    const x = randomRange(50, WORLD_WIDTH - 50);
+                    const y = randomRange(50, WORLD_HEIGHT - 50);
+                    if (isPositionFree(x, y, AI_START_RADIUS, [])) {
+                        const hue = (aiBalls.length * 90 + 200) % 360;
+                        aiBalls.push({
+                            x, y,
+                            r: AI_START_RADIUS,
+                            color: `hsl(${hue}, 75%, 60%)`,
+                            type: 'ai',
+                        });
+                        placed = true;
+                    }
+                    attempts++;
+                }
+                if (!placed) {
+                    // 强制生成
+                    aiBalls.push({
+                        x: randomRange(40, WORLD_WIDTH - 40),
+                        y: randomRange(40, WORLD_HEIGHT - 40),
+                        r: AI_START_RADIUS,
+                        color: `hsl(${Math.random() * 360}, 75%, 60%)`,
+                        type: 'ai',
+                    });
+                }
+            }
+        }
+
+        // ---------- 边界约束 ----------
+        function applyBoundary(ball) {
+            const r = ball.r;
+            ball.x = Math.min(Math.max(ball.x, r), WORLD_WIDTH - r);
+            ball.y = Math.min(Math.max(ball.y, r), WORLD_HEIGHT - r);
+        }
+
+        // ---------- AI 移动逻辑 ----------
+        function updateAI() {
+            for (let ai of aiBalls) {
+                // 寻找最近的食物、更小的AI、玩家（如果可以吃）
+                let target = null;
+                let minDist = Infinity;
+                // 1. 优先逃离更大的威胁 (玩家或AI)
+                let fleeTarget = null;
+                let fleeDist = Infinity;
+                // 威胁检测: 玩家
+                if (player.r > ai.r * AI_FLEE_RATIO) {
+                    const dx = player.x - ai.x;
+                    const dy = player.y - ai.y;
+                    const dist = Math.sqrt(dx*dx + dy*dy);
+                    if (dist < 250 && dist < fleeDist) {
+                        fleeDist = dist;
+                        fleeTarget = { x: player.x, y: player.y, r: player.r };
+                    }
+                }
+                // 威胁检测: 其他AI
+                for (let other of aiBalls) {
+                    if (other === ai) continue;
+                    if (other.r > ai.r * AI_FLEE_RATIO) {
+                        const dx = other.x - ai.x;
+                        const dy = other.y - ai.y;
+                        const dist = Math.sqrt(dx*dx + dy*dy);
+                        if (dist < 250 && dist < fleeDist) {
+                            fleeDist = dist;
+                            fleeTarget = { x: other.x, y: other.y, r: other.r };
+                        }
+                    }
+                }
+
+                if (fleeTarget) {
+                    // 逃跑：远离目标
+                    const dx = ai.x - fleeTarget.x;
+                    const dy = ai.y - fleeTarget.y;
+                    const len = Math.sqrt(dx*dx + dy*dy) || 1;
+                    const moveX = (dx / len) * (AI_SPEED_FACTOR * 1.8);
+                    const moveY = (dy / len) * (AI_SPEED_FACTOR * 1.8);
+                    ai.x += moveX;
+                    ai.y += moveY;
+                    applyBoundary(ai);
+                    continue; // 逃跑优先, 不进行其他行为
+                }
+
+                // 2. 没有威胁: 寻找可吃的目标 (食物 / 更小的AI / 玩家)
+                // 食物
+                for (let f of foods) {
+                    const dx = f.x - ai.x;
+                    const dy = f.y - ai.y;
+                    const dist = Math.sqrt(dx*dx + dy*dy);
+                    if (dist < minDist && dist < 300) {
+                        // 食物总是可以吃 (大小满足)
+                        minDist = dist;
+                        target = { x: f.x, y: f.y };
+                    }
+                }
+                // 更小的AI (可以吃)
+                for (let other of aiBalls) {
+                    if (other === ai) continue;
+                    if (ai.r > other.r * 1.15) {
+                        const dx = other.x - ai.x;
+                        const dy = other.y - ai.y;
+                        const dist = Math.sqrt(dx*dx + dy*dy);
+                        if (dist < minDist && dist < 300) {
+                            minDist = dist;
+                            target = { x: other.x, y: other.y };
+                        }
+                    }
+                }
+                // 玩家 (如果可以吃)
+                if (player.r > 0 && ai.r > player.r * 1.15) {
+                    const dx = player.x - ai.x;
+                    const dy = player.y - ai.y;
+                    const dist = Math.sqrt(dx*dx + dy*dy);
+                    if (dist < minDist && dist < 300) {
+                        minDist = dist;
+                        target = { x: player.x, y: player.y };
+                    }
+                }
+
+                if (target) {
+                    // 向目标移动
+                    const dx = target.x - ai.x;
+                    const dy = target.y - ai.y;
+                    const len = Math.sqrt(dx*dx + dy*dy) || 1;
+                    const moveX = (dx / len) * AI_SPEED_FACTOR;
+                    const moveY = (dy / len) * AI_SPEED_FACTOR;
+                    ai.x += moveX;
+                    ai.y += moveY;
+                } else {
+                    // 没有目标: 随机缓慢游荡
+                    ai.x += (Math.random() - 0.5) * AI_SPEED_FACTOR * 0.8;
+                    ai.y += (Math.random() - 0.5) * AI_SPEED_FACTOR * 0.8;
+                }
+                applyBoundary(ai);
+            }
+        }
+
+        // ---------- 玩家移动 ----------
+        function updatePlayer() {
+            if (gameOver) return;
+            // 根据鼠标位置移动
+            const dx = mouseX - player.x;
+            const dy = mouseY - player.y;
+            const dist = Math.sqrt(dx*dx + dy*dy);
+            if (dist > 2) {
+                const move = Math.min(dist, PLAYER_SPEED_FACTOR * 2.2); // 防止瞬间飞跃
+                const normX = dx / dist;
+                const normY = dy / dist;
+                player.x += normX * move;
+                player.y += normY * move;
+                applyBoundary(player);
+            }
+        }
+
+        // ---------- 检查玩家死亡 ----------
+        function checkPlayerDeath() {
+            // 如果玩家被AI吃掉 (AI更大且接触)
+            for (let ai of aiBalls) {
+                const dx = player.x - ai.x;
+                const dy = player.y - ai.y;
+                const dist = Math.sqrt(dx*dx + dy*dy);
+                if (dist < ai.r + player.r && canEat(ai, player)) {
+                    gameOver = true;
+                    // 显示GAME OVER
+                    return;
+                }
+            }
+        }
+
+        // ---------- 渲染 ----------
+        function render() {
+            ctx.clearRect(0, 0, WORLD_WIDTH, WORLD_HEIGHT);
+
+            // 绘制网格线 (装饰)
+            ctx.strokeStyle = '#1e3f4e';
+            ctx.lineWidth = 0.8;
+            for (let i = 0; i < WORLD_WIDTH; i += 40) {
+                ctx.beginPath();
+                ctx.moveTo(i, 0);
+                ctx.lineTo(i, WORLD_HEIGHT);
+                ctx.stroke();
+            }
+            for (let i = 0; i < WORLD_HEIGHT; i += 40) {
+                ctx.beginPath();
+                ctx.moveTo(0, i);
+                ctx.lineTo(WORLD_WIDTH, i);
+                ctx.stroke();
+            }
+
+            // 绘制食物
+            for (let f of foods) {
+                ctx.beginPath();
+                ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+                ctx.fillStyle = f.color;
+                ctx.shadowColor = '#aae0ff';
+                ctx.shadowBlur = 12;
+                ctx.fill();
+                ctx.shadowBlur = 0;
+            }
+
+            // 绘制AI
+            for (let ai of aiBalls) {
+                ctx.beginPath();
+                ctx.arc(ai.x, ai.y, ai.r, 0, Math.PI * 2);
+                ctx.fillStyle = ai.color;
+                ctx.shadowColor = '#ffffff30';
+                ctx.shadowBlur = 15;
+                ctx.fill();
+                // 描边
+                ctx.strokeStyle = '#ffffff90';
+                ctx.lineWidth = 2;
+                ctx.stroke();
+                // 眼睛 (简单)
+                ctx.shadowBlur = 0;
+                ctx.beginPath();
+                ctx.arc(ai.x - ai.r * 0.3, ai.y - ai.r * 0.2, ai.r * 0.15, 0, 2 * Math.PI);
+                ctx.fillStyle = '#ffffff';
+                ctx.fill();
+                ctx.beginPath();
+                ctx.arc(ai.x + ai.r * 0.3, ai.y - ai.r * 0.2, ai.r * 0.15, 0, 2 * Math.PI);
+                ctx.fill();
+                ctx.beginPath();
+                ctx.arc(ai.x - ai.r * 0.3, ai.y - ai.r * 0.2, ai.r * 0.07, 0, 2 * Math.PI);
+                ctx.fillStyle = '#000000';
+                ctx.fill();
+                ctx.beginPath();
+                ctx.arc(ai.x + ai.r * 0.3, ai.y - ai.r * 0.2, ai.r * 0.07, 0, 2 * Math.PI);
+                ctx.fill();
+            }
+
+            // 绘制玩家
+            ctx.beginPath();
+            ctx.arc(player.x, player.y, player.r, 0, Math.PI * 2);
+            ctx.fillStyle = player.color;
+            ctx.shadowColor = '#4ec0e9aa';
+            ctx.shadowBlur = 30;
+            ctx.fill();
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = 3;
+            ctx.stroke();
+            // 眼睛
+            ctx.shadowBlur = 0;
+            ctx.beginPath();
+            ctx.arc(player.x - player.r * 0.3, player.y - player.r * 0.2, player.r * 0.18, 0, 2 * Math.PI);
+            ctx.fillStyle = '#ffffff';
+            ctx.fill();
+            ctx.beginPath();
+            ctx.arc(player.x + player.r * 0.3, player.y - player.r * 0.2, player.r * 0.18, 0, 2 * Math.PI);
+            ctx.fill();
+            ctx.beginPath();
+            ctx.arc(player.x - player.r * 0.3, player.y - player.r * 0.2, player.r * 0.08, 0, 2 * Math.PI);
+            ctx.fillStyle = '#0b1a2e';
+            ctx.fill();
+            ctx.beginPath();
+            ctx.arc(player.x + player.r * 0.3, player.y - player.r * 0.2, player.r * 0.08, 0, 2 * Math.PI);
+            ctx.fill();
+
+            // 游戏结束遮罩
+            if (gameOver) {
+                ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+                ctx.fillRect(0, 0, WORLD_WIDTH, WORLD_HEIGHT);
+                ctx.font = 'bold 54px "Segoe UI", system-ui, sans-serif';
+                ctx.fillStyle = '#ff5e7c';
+                ctx.shadowColor = '#ff0000aa';
+                ctx.shadowBlur = 18;
+                ctx.textAlign = 'center';
+                ctx.fillText('💀 你被吃掉了', WORLD_WIDTH/2, WORLD_HEIGHT/2 - 20);
+                ctx.font = '28px sans-serif';
+                ctx.fillStyle = '#d0eaff';
+                ctx.fillText('点击“新的一局”继续', WORLD_WIDTH/2, WORLD_HEIGHT/2 + 60);
+                ctx.shadowBlur = 0;
+            }
+        }
+
+        // ---------- 游戏主循环 (更新) ----------
+        function gameLoop() {
+            if (!gameOver) {
+                updatePlayer();
+                updateAI();
+                handleEating();
+                checkPlayerDeath();
+                // 分数显示更新
+                updateScoreDisplay();
+            }
+            render();
+            requestAnimationFrame(gameLoop);
+        }
+
+        // ---------- 鼠标追踪 ----------
+        function onMouseMove(e) {
+            const rect = canvas.getBoundingClientRect();
+            const scaleX = canvas.width / rect.width;
+            const scaleY = canvas.height / rect.height;
+            const rawX = (e.clientX - rect.left) * scaleX;
+            const rawY = (e.clientY - rect.top) * scaleY;
+            // 边界裁剪（不要超出canvas, 但可以引导到边界）
+            mouseX = Math.min(Math.max(rawX, 0), WORLD_WIDTH);
+            mouseY = Math.min(Math.max(rawY, 0), WORLD_HEIGHT);
+        }
+
+        // 鼠标离开canvas时，不更新鼠标位置（保持最后位置），但玩家仍然移动到最后位置——无所谓
+
+        // ---------- 初始化与事件绑定 ----------
+        window.addEventListener('load', () => {
+            resetGame();
+
+            canvas.addEventListener('mousemove', onMouseMove);
+
+            // 触摸设备支持? 简单兼容, 但不强求
+            canvas.addEventListener('touchmove', (e) => {
+                e.preventDefault();
+                const rect = canvas.getBoundingClientRect();
+                const touch = e.touches[0];
+                const scaleX = canvas.width / rect.width;
+                const scaleY = canvas.height / rect.height;
+                mouseX = (touch.clientX - rect.left) * scaleX;
+                mouseY = (touch.clientY - rect.top) * scaleY;
+            }, { passive: false });
+
+            document.getElementById('resetBtn').addEventListener('click', () => {
+                resetGame();
+            });
+
+            // 开始循环
+            gameLoop();
+        });
+
+        // 窗口失去焦点时，鼠标复位到玩家中心？避免玩家一直移动。但为了不干扰，不移。
+        // 但防止玩家出界，边界已经处理。
+    })();
+</script>
+</body>
+</html>
